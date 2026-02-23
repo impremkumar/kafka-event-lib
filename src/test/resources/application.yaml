@@ -1,0 +1,23 @@
+kafka-event:
+  enabled: true
+  topic: test-events
+  application-tag: integration-test
+  bootstrap-servers: ${spring.embedded.kafka.brokers}
+  retry-attempts: 1
+  timeout-seconds: 5
+  metrics-enabled: true
+  async:
+    core-pool-size: 1
+    max-pool-size: 2
+    queue-capacity: 100
+    thread-name-prefix: "it-kafka-"
+  producer:
+    acks: "1"
+    batch-size: 16384
+    linger-ms: 0
+    buffer-memory: 33554432
+    compression-type: "none"
+
+logging:
+  level:
+    com.prem.kafka.event: DEBUG
