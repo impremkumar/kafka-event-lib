@@ -55,8 +55,8 @@ public class KafkaEventPublishingService {
      */
     public <T> void publishIfEnabled(String eventName, T data, EventMapper<T> mapper) {
         if (!properties.isEnabled() || publisher == null) {
-            log.trace("Kafka publishing skipped: enabled={}, publisherPresent={}",
-                properties.isEnabled(), publisher != null);
+            log.info("KAFKA_EVENT_SKIPPED eventName={} reason={}",
+                eventName, !properties.isEnabled() ? "kafka-disabled" : "publisher-unavailable");
             return;
         }
 
@@ -68,11 +68,12 @@ public class KafkaEventPublishingService {
             // Metrics and logging happen inside KafkaEventPublisher.publishAsync() callbacks.
             publisher.publishAsync(eventName, payload, schemaVersion);
 
-            log.debug("Kafka event enqueued for async publishing: eventName={}", eventName);
+            log.info("KAFKA_EVENT_ENQUEUED eventName={} dataType={} schemaVersion={}",
+                eventName, data != null ? data.getClass().getSimpleName() : "null", schemaVersion);
 
         } catch (Exception e) {
             // Never propagate — Kafka publishing must never impact the calling workflow
-            log.error("Failed to initiate Kafka event publishing: eventName={}, error={}",
+            log.error("KAFKA_EVENT_ENQUEUE_ERROR eventName={} error={}",
                 eventName, e.getMessage(), e);
         }
     }

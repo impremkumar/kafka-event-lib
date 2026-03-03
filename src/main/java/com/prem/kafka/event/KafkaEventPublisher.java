@@ -15,19 +15,32 @@ import org.springframework.scheduling.annotation.Async;
 
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Asynchronous Kafka event publisher with Micrometer metrics.
+ * Asynchronous Kafka event publisher with Micrometer metrics and structured Splunk-ready logging.
  *
  * <p>All publishing operations run on the dedicated {@code kafkaEventExecutor} thread pool
  * (configured via {@code kafka-event.async.*}) so they never block the HTTP request thread.
  * This is a pure fire-and-forget publisher: the caller does not need to handle the returned
  * {@link CompletableFuture} — it is used internally for metrics and logging callbacks.
  *
- * <p>Metrics recorded per publish attempt:
+ * <p><b>Structured log events emitted (Splunk-indexed fields):</b>
+ * <ul>
+ *   <li>{@code KAFKA_EVENT_SUBMIT}  — event accepted, about to call kafkaTemplate.send()</li>
+ *   <li>{@code KAFKA_EVENT_SUCCESS} — Kafka broker acknowledged; includes latency_ms, partition, offset</li>
+ *   <li>{@code KAFKA_EVENT_FAILURE} — Kafka send failed; includes latency_ms and error message</li>
+ *   <li>{@code KAFKA_SERIALIZATION_FAILURE} — JSON serialization failed before any network call</li>
+ * </ul>
+ *
+ * <p><b>Failure file logging:</b> When a send or serialization failure occurs, the full event
+ * payload is written to a dedicated failure log file via {@link KafkaFailureFileLogger}.
+ * This ensures no payload is silently lost even if Kafka is unavailable.
+ *
+ * <p><b>Metrics recorded per publish attempt:</b>
  * <ul>
  *   <li>{@code kafka.event.latency} — Timer with tags: event_name, topic, status, application</li>
- *   <li>{@code kafka.event.count} — Counter with tags: event_name, topic, status, application</li>
+ *   <li>{@code kafka.event.count}   — Counter with tags: event_name, topic, status, application</li>
  * </ul>
  * Additional low-level producer metrics (send rate, byte rate, batch size, error rate)
  * are automatically provided by {@code MicrometerProducerListener} registered on the
@@ -46,15 +59,17 @@ public class KafkaEventPublisher {
     private final MeterRegistry meterRegistry;
     @Qualifier("kafkaEventObjectMapper")
     private final ObjectMapper objectMapper;
+    private final KafkaFailureFileLogger failureFileLogger;
 
     /**
      * Asynchronously publishes an event to Kafka.
      *
      * <p>This method runs on the {@code kafkaEventExecutor} thread pool.
-     * Failures are logged and recorded in metrics but never propagated to the caller.
+     * Failures are logged (main log + failure file), recorded in metrics, but never
+     * propagated to the caller. The fire-and-forget contract is always honoured.
      *
-     * @param eventName the logical name of the event (e.g., "ProfileFetched")
-     * @param payload the event data as a key-value map
+     * @param eventName     the logical name of the event (e.g., "ProfileFetched")
+     * @param payload       the event data as a key-value map
      * @param schemaVersion the schema version for this event payload
      * @return a CompletableFuture that completes when Kafka acknowledges or fails;
      *         the caller does not need to await this
@@ -69,28 +84,37 @@ public class KafkaEventPublisher {
         String topic = properties.getTopic();
         String appTag = properties.getApplicationTag();
 
+        KafkaEventMetadata metadata = KafkaEventMetadata.of(eventName, topic, schemaVersion);
+        String correlationId = metadata.correlationId();
+
         try {
-            KafkaEventMetadata metadata = KafkaEventMetadata.of(eventName, topic, schemaVersion);
             KafkaEventEnvelope envelope = new KafkaEventEnvelope(metadata, payload);
             String json = objectMapper.writeValueAsString(envelope);
 
-            log.debug("Publishing Kafka event: eventName={}, topic={}, correlationId={}",
-                eventName, topic, metadata.correlationId());
+            log.info("KAFKA_EVENT_SUBMIT eventName={} topic={} correlationId={} application={} thread={}",
+                eventName, topic, correlationId, appTag, Thread.currentThread().getName());
+
+            // Capture nanos after serialization — measures only the network/broker round-trip
+            long sendStartNanos = System.nanoTime();
 
             CompletableFuture<SendResult<String, String>> future =
-                kafkaTemplate.send(topic, metadata.correlationId(), json).toCompletableFuture();
+                kafkaTemplate.send(topic, correlationId, json).toCompletableFuture();
 
             future.whenComplete((result, ex) -> {
+                long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sendStartNanos);
                 if (ex != null) {
                     recordMetrics(sample, eventName, topic, appTag, "FAILURE");
-                    log.error("Kafka send failed: eventName={}, topic={}, error={}",
-                        eventName, topic, ex.getMessage(), ex);
+                    log.error("KAFKA_EVENT_FAILURE eventName={} topic={} correlationId={} latency_ms={} application={} error={}",
+                        eventName, topic, correlationId, latencyMs, appTag, ex.getMessage(), ex);
+                    // Write full payload to failure file for recovery
+                    failureFileLogger.logSendFailure(eventName, topic, correlationId, json, ex);
                 } else {
                     recordMetrics(sample, eventName, topic, appTag, "SUCCESS");
-                    log.info("Kafka event published: eventName={}, topic={}, partition={}, offset={}",
-                        eventName, topic,
+                    log.info("KAFKA_EVENT_SUCCESS eventName={} topic={} correlationId={} latency_ms={} partition={} offset={} application={}",
+                        eventName, topic, correlationId, latencyMs,
                         result.getRecordMetadata().partition(),
-                        result.getRecordMetadata().offset());
+                        result.getRecordMetadata().offset(),
+                        appTag);
                 }
             });
 
@@ -98,7 +122,10 @@ public class KafkaEventPublisher {
 
         } catch (JsonProcessingException e) {
             recordMetrics(sample, eventName, topic, appTag, "SERIALIZATION_ERROR");
-            log.error("Failed to serialize Kafka event payload: eventName={}, error={}", eventName, e.getMessage(), e);
+            log.error("KAFKA_SERIALIZATION_FAILURE eventName={} topic={} correlationId={} application={} error={}",
+                eventName, topic, correlationId, appTag, e.getMessage(), e);
+            // Write raw payload map to failure file (JSON not available since serialization failed)
+            failureFileLogger.logSerializationFailure(eventName, topic, correlationId, payload, e);
             return CompletableFuture.failedFuture(e);
         }
     }

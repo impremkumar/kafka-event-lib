@@ -8,6 +8,9 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
 import java.util.Map;
 
+// Static singleton avoids creating a new ObjectMapper + JavaTimeModule on every toJson() call.
+// ObjectMapper is thread-safe after configuration; reuse is safe at any volume.
+
 /**
  * Immutable record representing the complete Kafka event structure.
  * Contains both metadata (event context) and payload (event data).
@@ -33,6 +36,10 @@ public record KafkaEventEnvelope(
     @JsonProperty("metadata") KafkaEventMetadata metadata,
     @JsonProperty("payload") Map<String, Object> payload
 ) {
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+        .registerModule(new JavaTimeModule())
+        .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+
     /**
      * Serializes this event envelope to a JSON string.
      * Note: the primary serialization path uses the {@code kafkaEventObjectMapper} bean
@@ -43,9 +50,6 @@ public record KafkaEventEnvelope(
      * @throws JsonProcessingException if serialization fails
      */
     public String toJson() throws JsonProcessingException {
-        ObjectMapper objectMapper = new ObjectMapper();
-        objectMapper.registerModule(new JavaTimeModule());
-        objectMapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
-        return objectMapper.writeValueAsString(this);
+        return MAPPER.writeValueAsString(this);
     }
 }
