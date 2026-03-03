@@ -102,6 +102,13 @@ public class KafkaEventProperties {
 
         /** Thread name prefix for operational identification in thread dumps. */
         private String threadNamePrefix = "kafka-event-async-";
+
+        /**
+         * Seconds to wait for in-flight publishing tasks to complete during graceful shutdown.
+         * Increase this value for high-TPS deployments where the queue may hold many pending events.
+         * Default: {@code 30}.
+         */
+        private int awaitTerminationSeconds = 30;
     }
 
     /**

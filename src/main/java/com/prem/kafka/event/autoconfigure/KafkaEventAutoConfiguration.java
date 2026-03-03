@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.prem.kafka.event.KafkaEventPublisher;
 import com.prem.kafka.event.KafkaEventPublishingService;
+import com.prem.kafka.event.KafkaFailureFileLogger;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tag;
 import lombok.extern.slf4j.Slf4j;
@@ -188,12 +189,13 @@ public class KafkaEventAutoConfiguration {
         executor.setThreadNamePrefix(async.getThreadNamePrefix());
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
         executor.setWaitForTasksToCompleteOnShutdown(true);
-        executor.setAwaitTerminationSeconds(30);
+        executor.setAwaitTerminationSeconds(async.getAwaitTerminationSeconds());
         executor.initialize();
 
-        log.info("kafkaEventExecutor configured: corePoolSize={}, maxPoolSize={}, queueCapacity={}, prefix={}",
+        log.info("kafkaEventExecutor configured: corePoolSize={}, maxPoolSize={}, queueCapacity={}, prefix={}, awaitTerminationSeconds={}",
             async.getCorePoolSize(), async.getMaxPoolSize(),
-            async.getQueueCapacity(), async.getThreadNamePrefix());
+            async.getQueueCapacity(), async.getThreadNamePrefix(),
+            async.getAwaitTerminationSeconds());
         return executor;
     }
 
@@ -218,6 +220,22 @@ public class KafkaEventAutoConfiguration {
     }
 
     /**
+     * Dedicated failure file logger for Kafka send and serialization failures.
+     *
+     * <p>Routes to {@code kafka-event-failures.log} via the named SLF4J logger
+     * {@code "com.prem.kafka.event.failure"} configured in {@code logback-spring.xml}.
+     * Ensures that every failed event payload is written to a separate recovery file
+     * so that no data is silently lost when the Kafka broker is unavailable.
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "kafka-event", name = "enabled", havingValue = "true")
+    public KafkaFailureFileLogger kafkaFailureFileLogger() {
+        log.info("KafkaFailureFileLogger registered — Kafka failures will be written to kafka-event-failures.log");
+        return new KafkaFailureFileLogger();
+    }
+
+    /**
      * The actual async publisher bean.
      * Only created when {@code kafka-event.enabled=true}.
      * Injected into {@link KafkaEventPublishingService} via {@code @Autowired(required=false)}.
@@ -229,10 +247,12 @@ public class KafkaEventAutoConfiguration {
             KafkaTemplate<String, String> kafkaEventTemplate,
             KafkaEventProperties properties,
             MeterRegistry meterRegistry,
-            ObjectMapper kafkaEventObjectMapper) {
+            ObjectMapper kafkaEventObjectMapper,
+            KafkaFailureFileLogger kafkaFailureFileLogger) {
 
         log.info("KafkaEventPublisher created: topic={}, applicationTag={}",
             properties.getTopic(), properties.getApplicationTag());
-        return new KafkaEventPublisher(kafkaEventTemplate, properties, meterRegistry, kafkaEventObjectMapper);
+        return new KafkaEventPublisher(kafkaEventTemplate, properties, meterRegistry,
+            kafkaEventObjectMapper, kafkaFailureFileLogger);
     }
 }

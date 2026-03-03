@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration scan="true" scanPeriod="30 seconds">
+
+    <!--
+        logback-spring.xml — kafka-event-lib
+        ======================================
+        Reference logging configuration for applications using kafka-event-lib.
+        Copy this file into your consuming application's src/main/resources/ and
+        merge with any existing logback configuration.
+
+        Appenders:
+          CONSOLE          — synchronous console output (all levels)
+          ASYNC_FILE       — async rolling file for main library logs (7-day retention)
+          ASYNC_FAILURE    — async rolling file for Kafka failure payloads (30-day retention)
+
+        Log files:
+          logs/kafka-event-lib.log          — general library activity
+          logs/kafka-event-failures.log     — full event payloads that failed to publish (recovery file)
+
+        Key loggers:
+          com.prem.kafka.event.failure      — routes ONLY to ASYNC_FAILURE (payload recovery)
+          com.prem.kafka.event              — routes to CONSOLE + ASYNC_FILE
+    -->
+
+    <!-- Pattern includes MDC correlationId for end-to-end tracing across async threads -->
+    <property name="LOG_PATTERN"
+              value="%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} [%X{correlationId}] - %msg%n"/>
+
+    <!-- ══════════════════════════════════════════════════════════════════════
+         CONSOLE — synchronous (console I/O is fast; async risks interleaved output)
+         ══════════════════════════════════════════════════════════════════════ -->
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>${LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <!-- ══════════════════════════════════════════════════════════════════════
+         MAIN FILE — daily rotation + size splits → logs/archived/
+         Retention: 7 days / 500 MB total
+         ══════════════════════════════════════════════════════════════════════ -->
+    <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>logs/kafka-event-lib.log</file>
+        <encoder>
+            <pattern>${LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>logs/archived/kafka-event-lib.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>10MB</maxFileSize>
+            <maxHistory>7</maxHistory>
+            <totalSizeCap>500MB</totalSizeCap>
+            <cleanHistoryOnStart>true</cleanHistoryOnStart>
+        </rollingPolicy>
+    </appender>
+
+    <!-- Async wrapper — decouples disk I/O from business threads -->
+    <appender name="ASYNC_FILE" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="FILE"/>
+        <queueSize>512</queueSize>
+        <discardingThreshold>0</discardingThreshold>  <!-- never discard any level -->
+        <neverBlock>false</neverBlock>                <!-- block (not drop) when queue full -->
+        <includeCallerData>false</includeCallerData>  <!-- avoid expensive stack capture -->
+    </appender>
+
+    <!-- ══════════════════════════════════════════════════════════════════════
+         FAILURE FILE — dedicated file for Kafka publish failures
+         Stores full event JSON payloads for recovery and auditing.
+         Retention: 30 days / 2 GB total (longer than main — payloads may be large)
+         ══════════════════════════════════════════════════════════════════════ -->
+    <appender name="FAILURE_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>logs/kafka-event-failures.log</file>
+        <encoder>
+            <pattern>${LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>logs/archived/kafka-event-failures.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>50MB</maxFileSize>
+            <maxHistory>30</maxHistory>
+            <totalSizeCap>2GB</totalSizeCap>
+            <cleanHistoryOnStart>true</cleanHistoryOnStart>
+        </rollingPolicy>
+    </appender>
+
+    <!-- Async wrapper for failure file — larger queue to absorb burst failures -->
+    <appender name="ASYNC_FAILURE_FILE" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="FAILURE_FILE"/>
+        <queueSize>1024</queueSize>
+        <discardingThreshold>0</discardingThreshold>  <!-- NEVER discard failure payloads -->
+        <neverBlock>false</neverBlock>                <!-- block (not drop) — failures must be persisted -->
+        <includeCallerData>false</includeCallerData>
+    </appender>
+
+    <!-- ══════════════════════════════════════════════════════════════════════
+         NAMED LOGGERS
+         additivity=false prevents duplicate output to root appender
+         ══════════════════════════════════════════════════════════════════════ -->
+
+    <!--
+        Failure payload logger — routes ONLY to the dedicated failure file.
+        This logger is used exclusively by KafkaFailureFileLogger.
+        DO NOT change this logger name — it must match KafkaFailureFileLogger's constant.
+    -->
+    <logger name="com.prem.kafka.event.failure" level="ERROR" additivity="false">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="ASYNC_FAILURE_FILE"/>
+    </logger>
+
+    <!-- Main kafka-event-lib library logger (INFO level for production) -->
+    <logger name="com.prem.kafka.event" level="INFO" additivity="false">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="ASYNC_FILE"/>
+    </logger>
+
+    <!-- Spring framework loggers — INFO is sufficient for production -->
+    <logger name="org.springframework.kafka" level="WARN" additivity="false">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="ASYNC_FILE"/>
+    </logger>
+    <logger name="org.springframework.boot" level="INFO" additivity="false">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="ASYNC_FILE"/>
+    </logger>
+    <logger name="org.apache.kafka" level="WARN" additivity="false">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="ASYNC_FILE"/>
+    </logger>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="ASYNC_FILE"/>
+    </root>
+
+</configuration>
